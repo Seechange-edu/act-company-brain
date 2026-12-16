@@ -1,0 +1,494 @@
+# company-brain build and deploy (Action Factory).
+# Triggered by a Release published on this public repository via Parse-Action-Tag (type: stringify)
+# from the private source repository Seechange-edu/company-brain.
+#
+# Secrets:   ACTION_TOKEN, REMOTE_SSH_KEY
+# Variables: AWS_ROLE_ARN, AWS_REGION, AWS_ECR_REPOSITORY, REMOTE_USER
+name: Build and Deploy Image
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'act-company-brain Release tag to redeploy (empty = latest)'
+        required: false
+        type: string
+
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy_target:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/company-brain/')
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      platform: ${{ steps.platform.outputs.platform }}
+      runner: ${{ steps.platform.outputs.runner }}
+      mode: ${{ steps.platform.outputs.mode }}
+      smoke_host: ${{ steps.platform.outputs.smoke_host }}
+    steps:
+      - name: Resolve deployment platform
+        id: platform
+        env:
+          GH_TOKEN: ${{ secrets.ACTION_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ -n "$RELEASE_TAG" ]; then
+              raw_body=$(gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" --json body -q .body)
+            else
+              raw_body=$(gh release view --repo "${{ github.repository }}" --json body -q .body)
+            fi
+            payload=$(jq -er 'fromjson | objects' <<< "$raw_body")
+          else
+            payload=$(jq -er '.release.body | fromjson | objects' "$GITHUB_EVENT_PATH")
+          fi
+          platform=$(jq -er 'if .targetPlatform == null then "linux/amd64" else .targetPlatform end' <<< "$payload")
+          mode=$(jq -er 'if .deploymentMode == null then "standard" else .deploymentMode end' <<< "$payload")
+          tag=$(jq -er '.branch | strings' <<< "$payload")
+          case "$platform" in
+            linux/amd64) runner=ubuntu-latest ;;
+            linux/arm64) runner=ubuntu-24.04-arm ;;
+            *) echo "::error::Unsupported targetPlatform in release payload"; exit 1 ;;
+          esac
+          case "$mode:$tag" in
+            arm64-smoke:*-arm64)
+              if [ "$platform" != linux/arm64 ]; then
+                echo "::error::ARM64 smoke requires an ARM64 target"
+                exit 1
+              fi
+              smoke_host=$(jq -er '.remoteHost | strings | select(test("^[A-Za-z0-9][A-Za-z0-9.-]*$"))' <<< "$payload")
+              printf 'smoke_host=%s\n' "$smoke_host" >> "$GITHUB_OUTPUT"
+              ;;
+            standard:*-arm64)
+              echo "::error::ARM64 smoke tag is missing its deployment mode"
+              exit 1
+              ;;
+            standard:*) ;;
+            *)
+              echo "::error::Invalid deployment mode or ARM64 smoke tag"
+              exit 1
+              ;;
+          esac
+          printf 'platform=%s\nrunner=%s\nmode=%s\n' "$platform" "$runner" "$mode" >> "$GITHUB_OUTPUT"
+
+  action_trigger:
+    needs: deploy_target
+    runs-on: ${{ needs.deploy_target.outputs.runner }}
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      active: ${{ steps.deploy-vars.outputs.active }}
+      image_tag: ${{ steps.deploy-vars.outputs.image_tag }}
+      deployment_mode: ${{ needs.deploy_target.outputs.mode }}
+      teams_webhook: ${{ steps.deploy-vars.outputs.teams_webhook }}
+      remote_host: ${{ steps.deploy-vars.outputs.remote_host }}
+      ecr_name: ${{ steps.deploy-vars.outputs.ecr_name }}
+      ecr_registry: ${{ steps.login-pf-aws-ecr.outputs.registry }}
+      source_repo: ${{ steps.relinfo.outputs.source_repo }}
+      commit_sha: ${{ steps.relinfo.outputs.commit_sha }}
+      commit_short: ${{ steps.relinfo.outputs.commit_short }}
+      commit_message: ${{ steps.relinfo.outputs.commit_message }}
+      commit_url: ${{ steps.relinfo.outputs.commit_url }}
+      release_notes: ${{ steps.relinfo.outputs.release_notes }}
+    steps:
+      - name: Get tag info (release event)
+        if: github.event_name == 'release'
+        uses: Seechange-edu/Parse-Action-Tag@main
+        with:
+          githubToken: ${{ secrets.ACTION_TOKEN }}
+          type: parse
+
+      - name: Resolve deploy vars (manual dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.ACTION_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$RELEASE_TAG" ]; then
+            BODY=$(gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" --json body -q .body)
+          else
+            BODY=$(gh release view --repo "${{ github.repository }}" --json body -q .body)
+          fi
+          jq -er '
+            "BRANCH=\(.branch)",
+            "REPOSITORY=\(.repository)",
+            "PUSHREF=\(.pushRef)",
+            "REMOTE_HOST=\(.remoteHost)",
+            "TEAMS_WEBHOOK=\(.teamsWebhook // "")",
+            (.envValue | to_entries[] | "\(.key)=\(.value)")
+          ' <<< "$BODY" >> "$GITHUB_ENV"
+
+      # Runs before checkout/build so notify-teams still has context when a later step fails.
+      # Prefix image_tag with `frontend-` so frontend and future backend images can share one ECR repo.
+      - name: Export deploy vars
+        id: deploy-vars
+        env:
+          TEAMS_WEBHOOK_URL: ${{ env.TEAMS_WEBHOOK }}
+        run: |
+          {
+            echo "active=${{ env.ACTIVE }}"
+            echo "image_tag=frontend-${{ env.BRANCH || 'latest' }}"
+            printf 'teams_webhook=%s\n' "$TEAMS_WEBHOOK_URL"
+            echo "remote_host=${{ env.REMOTE_HOST }}"
+            echo "ecr_name=${{ env.PUSHREF }}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          repository: Seechange-edu/${{ env.REPOSITORY }}
+          token: ${{ secrets.ACTION_TOKEN }}
+          ref: ${{ env.BRANCH }}
+
+      - name: Collect commit and release info
+        id: relinfo
+        env:
+          GH_TOKEN: ${{ secrets.ACTION_TOKEN }}
+          SRC_REPO: Seechange-edu/${{ env.REPOSITORY }}
+          REF: ${{ env.BRANCH }}
+        run: |
+          set -euo pipefail
+          SHA=$(git rev-parse HEAD)
+          SHORT=$(git rev-parse --short HEAD)
+          SUBJECT=$(git log -1 --pretty=%s)
+          # Strip HTML comments (release-meta) and stale failed-deploy banners before truncating.
+          NOTES=$(gh release view "$REF" --repo "$SRC_REPO" --json body -q .body 2>/dev/null \
+            | perl -0pe 's/<!--.*?-->\n?//gs; s/^> ❌ \*\*[^\n]*\n(?:> [^\n]*\n)*\n?//mg' \
+            | head -c 1500 || true)
+          if [ -z "$NOTES" ]; then NOTES="_(no release notes — branch deploy)_"; fi
+          D=$(openssl rand -hex 8)
+          {
+            echo "source_repo=$SRC_REPO"
+            echo "commit_sha=$SHA"
+            echo "commit_short=$SHORT"
+            echo "commit_url=${{ github.server_url }}/$SRC_REPO/commit/$SHA"
+            echo "commit_message<<$D"
+            echo "$SUBJECT"
+            echo "$D"
+            echo "release_notes<<$D"
+            echo "$NOTES"
+            echo "$D"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install and build Next.js standalone
+        env:
+          ACTIVE: ${{ env.ACTIVE }}
+          ENV_FILE: ${{ env.ENV_FILE }}
+          DOCKER_BUILD: 'true'
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: |
+          set -euo pipefail
+          npm ci
+          if [ -n "${ENV_FILE:-}" ]; then
+            cp "./env/$ENV_FILE" .env.production
+          else
+            cp "./env/${ACTIVE}.env" .env.production
+          fi
+          npm run build
+          if [ ! -f ".next/standalone/server.js" ] || [ ! -d ".next/static" ]; then
+            echo "::error::Build output missing .next/standalone/server.js or .next/static."
+            exit 1
+          fi
+
+      - name: Setup AWS ECR credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-session-name: GitHubActions-ECR-Push
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Login to AWS ECR
+        id: login-pf-aws-ecr
+        uses: aws-actions/amazon-ecr-login@v1
+
+      - name: Build and push Docker image
+        env:
+          TARGET_PLATFORM: ${{ needs.deploy_target.outputs.platform }}
+          ECR_REGISTRY: ${{ steps.login-pf-aws-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY }}
+          ECR_NAME: ${{ steps.deploy-vars.outputs.ecr_name }}
+          IMAGE_TAG: ${{ steps.deploy-vars.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}/${ECR_NAME}:${IMAGE_TAG}"
+          docker build --platform "$TARGET_PLATFORM" --tag "${IMAGE_URI}" --file Dockerfile-Self .
+          docker push "${IMAGE_URI}"
+          echo "IMAGE_URI=${IMAGE_URI}" >> "$GITHUB_ENV"
+
+      - name: Get ECR login token
+        id: ecr-login-token
+        run: |
+          ECR_TOKEN=$(aws ecr get-login-password --region ${{ vars.AWS_REGION }})
+          D=$(openssl rand -hex 8)
+          {
+            echo "token<<$D"
+            echo "$ECR_TOKEN"
+            echo "$D"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: SSH and run Docker image
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          TARGET_PLATFORM: ${{ needs.deploy_target.outputs.platform }}
+          ECR_REGISTRY: ${{ steps.login-pf-aws-ecr.outputs.registry }}
+          ECR_TOKEN: ${{ steps.ecr-login-token.outputs.token }}
+          IMAGE_URI: ${{ env.IMAGE_URI }}
+          CONTAINER_NAME: ${{ env.NAME }}
+          OUT_PORT: ${{ env.OUT_PORT }}
+          PORT: ${{ env.PORT }}
+        with:
+          host: ${{ needs.deploy_target.outputs.mode == 'arm64-smoke' && needs.deploy_target.outputs.smoke_host || env.REMOTE_HOST }}
+          username: ${{ vars.REMOTE_USER }}
+          key: ${{ secrets.REMOTE_SSH_KEY }}
+          envs: TARGET_PLATFORM,ECR_REGISTRY,ECR_TOKEN,IMAGE_URI,CONTAINER_NAME,OUT_PORT,PORT
+          script: |
+            set -euo pipefail
+            printf '%s\n' "${ECR_TOKEN}" | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
+
+            host_platform=$(docker info --format '{{.OSType}}/{{.Architecture}}')
+            case "$host_platform" in
+              linux/x86_64) host_platform=linux/amd64 ;;
+              linux/aarch64) host_platform=linux/arm64 ;;
+            esac
+            if [ "$host_platform" != "$TARGET_PLATFORM" ]; then
+              echo "Deployment aborted: Docker host is $host_platform, expected $TARGET_PLATFORM" >&2
+              exit 1
+            fi
+
+            # Pull before touching the running container so a pull failure leaves the current release online.
+            docker pull "${IMAGE_URI}"
+            image_platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "${IMAGE_URI}")
+            if [ "$image_platform" != "$TARGET_PLATFORM" ]; then
+              echo "Deployment aborted: image is $image_platform, expected $TARGET_PLATFORM" >&2
+              exit 1
+            fi
+
+            if docker ps -a --format '{{.Names}}' | grep -Fxq -- "${CONTAINER_NAME}"; then
+              docker rm -f "${CONTAINER_NAME}"
+            fi
+
+            # Bind on all interfaces (0.0.0.0:${OUT_PORT}) so both direct IP and local Nginx can reach it.
+            container_id=$(docker run -d \
+              --name "${CONTAINER_NAME}" \
+              -p "${OUT_PORT}:${PORT}" \
+              --restart unless-stopped \
+              "${IMAGE_URI}")
+
+            # Verify the container stays running without restarts and serves HTTP 200 twice in a row.
+            initial_state=$(docker inspect --format '{{.State.Status}} {{.RestartCount}} {{.State.StartedAt}}' "$container_id" 2>/dev/null || echo missing)
+            deadline=$(($(date +%s) + 30))
+            streak=0
+            while [ "$(date +%s)" -lt "$deadline" ]; do
+              state=$(docker inspect --format '{{.State.Status}} {{.RestartCount}} {{.State.StartedAt}}' "$container_id" 2>/dev/null || echo missing)
+              case "$state" in
+                'running 0 '*) ;;
+                *)
+                  echo "Container did not stay running during startup: $state" >&2
+                  break
+                  ;;
+              esac
+              if [ "$state" != "$initial_state" ]; then
+                echo "Container restarted during startup: $state" >&2
+                break
+              fi
+              status=$(curl --silent --connect-timeout 2 --max-time 3 --output /dev/null \
+                --write-out '%{http_code}' "http://127.0.0.1:${OUT_PORT}/" || true)
+              if [ "$status" = "200" ]; then
+                streak=$((streak + 1))
+                if [ "$streak" -ge 2 ]; then
+                  echo "Readiness check passed on port ${OUT_PORT} (2 consecutive HTTP 200 responses)."
+                  exit 0
+                fi
+              else
+                streak=0
+              fi
+              sleep 2
+            done
+
+            echo "Deployment failed readiness check; last container state and logs:" >&2
+            docker inspect --format '{{json .State}}' "$container_id" || true
+            docker logs --tail 100 "$container_id" || true
+            exit 1
+
+  # Housekeeping only: never fails the run.
+  prune-images:
+    needs: [action_trigger]
+    if: needs.action_trigger.result == 'success' && needs.action_trigger.outputs.deployment_mode != 'arm64-smoke'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prune dangling Docker images
+        continue-on-error: true
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ needs.action_trigger.outputs.remote_host }}
+          username: ${{ vars.REMOTE_USER }}
+          key: ${{ secrets.REMOTE_SSH_KEY }}
+          script: docker image prune --force
+
+      # Component-scoped: frontend and future backend images share ${AWS_ECR_REPOSITORY}/${ECR_NAME},
+      # so this job only touches `frontend-vX.Y.Z` tags.
+      - name: Prune old semver Docker images
+        continue-on-error: true
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          ECR_REGISTRY: ${{ needs.action_trigger.outputs.ecr_registry }}
+          ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY }}
+          ECR_NAME: ${{ needs.action_trigger.outputs.ecr_name }}
+          IMAGE_TAG: ${{ needs.action_trigger.outputs.image_tag }}
+          COMPONENT: frontend
+        with:
+          host: ${{ needs.action_trigger.outputs.remote_host }}
+          username: ${{ vars.REMOTE_USER }}
+          key: ${{ secrets.REMOTE_SSH_KEY }}
+          envs: ECR_REGISTRY,ECR_REPOSITORY,ECR_NAME,IMAGE_TAG,COMPONENT
+          script: |
+            IMAGE_PREFIX="${ECR_REGISTRY}/${ECR_REPOSITORY}/${ECR_NAME}"
+            CURRENT="${IMAGE_TAG}"
+
+            if ! echo "$CURRENT" | grep -qE "^${COMPONENT}-[vV][0-9]+\.[0-9]+\.[0-9]+$"; then
+              echo "Skip prune: IMAGE_TAG '${CURRENT}' is not ${COMPONENT}-semver"
+              exit 0
+            fi
+
+            if ! LOCAL_IMAGES=$(docker images --format '{{.Repository}} {{.Tag}}'); then
+              echo "Skip version prune: could not list local Docker images" >&2
+              exit 0
+            fi
+
+            mapfile -t TAGS < <(
+              awk -v repo="$IMAGE_PREFIX" '$1 == repo { print $2 }' <<< "$LOCAL_IMAGES" \
+                | grep -E "^${COMPONENT}-[vV][0-9]+\.[0-9]+\.[0-9]+$" \
+                | sort -V
+            )
+
+            if ! grep -Fxq -- "$CURRENT" <<< "$(printf '%s\n' "${TAGS[@]}")"; then
+              echo "Skip version prune: ${IMAGE_PREFIX}:${CURRENT} is not in the local version list"
+              exit 0
+            fi
+
+            PREV=$(printf '%s\n' "${TAGS[@]}" | sort -V | awk -v cur="$CURRENT" '
+              { a[++n]=$0 }
+              END { for(i=1;i<=n;i++) if(a[i]==cur && i>1) { print a[i-1]; exit } }')
+
+            if [ -n "$PREV" ]; then
+              echo "Keep: ${CURRENT}, ${PREV}"
+            else
+              echo "Keep: ${CURRENT} only (no previous version)"
+            fi
+
+            for tag in "${TAGS[@]}"; do
+              [ "$tag" = "$CURRENT" ] && continue
+              [ -n "$PREV" ] && [ "$tag" = "$PREV" ] && continue
+              echo "Removing ${IMAGE_PREFIX}:${tag}"
+              docker rmi "${IMAGE_PREFIX}:${tag}" 2>/dev/null || true
+            done
+
+  # Notification only: never fails the run.
+  notify-teams:
+    needs: [action_trigger]
+    if: always() && needs.action_trigger.outputs.teams_webhook != ''
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Teams notification (Power Automate)
+        env:
+          WEBHOOK: ${{ needs.action_trigger.outputs.teams_webhook }}
+          STATUS: ${{ needs.action_trigger.result }}
+          REPOSITORY: ${{ github.repository }}
+          SOURCE_REPO: ${{ needs.action_trigger.outputs.source_repo }}
+          ENVIRONMENT: ${{ needs.action_trigger.outputs.active }}
+          TAG: ${{ needs.action_trigger.outputs.image_tag }}
+          COMMIT_SHA: ${{ needs.action_trigger.outputs.commit_sha }}
+          COMMIT_SHORT: ${{ needs.action_trigger.outputs.commit_short }}
+          COMMIT_MESSAGE: ${{ needs.action_trigger.outputs.commit_message }}
+          COMMIT_URL: ${{ needs.action_trigger.outputs.commit_url }}
+          RELEASE_NOTES: ${{ needs.action_trigger.outputs.release_notes }}
+          ACTOR: ${{ github.actor }}
+          EVENT: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          jq -n \
+            --arg status "$STATUS" \
+            --arg source_repo "$SOURCE_REPO" \
+            --arg environment "$ENVIRONMENT" \
+            --arg tag "$TAG" \
+            --arg commit_short "$COMMIT_SHORT" \
+            --arg commit_message "$COMMIT_MESSAGE" \
+            --arg commit_url "$COMMIT_URL" \
+            --arg release_notes "$RELEASE_NOTES" \
+            --arg actor "$ACTOR" \
+            --arg event "$EVENT" \
+            --arg run_url "$RUN_URL" \
+            '{
+              type: "message",
+              attachments: [{
+                contentType: "application/vnd.microsoft.card.adaptive",
+                contentUrl: null,
+                content: {
+                  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                  type: "AdaptiveCard",
+                  version: "1.4",
+                  msteams: { width: "Full" },
+                  body: [
+                    {
+                      type: "Container",
+                      style: (if $status == "success" then "good" else "attention" end),
+                      bleed: true,
+                      items: [
+                        {
+                          type: "TextBlock",
+                          text: (if $status == "success" then "✅ Deploy succeeded" else "❌ Deploy failed" end),
+                          weight: "Bolder",
+                          size: "Medium",
+                          wrap: true
+                        },
+                        {
+                          type: "TextBlock",
+                          text: ($source_repo + " → " + $environment),
+                          spacing: "None",
+                          isSubtle: true,
+                          wrap: true
+                        }
+                      ]
+                    },
+                    {
+                      type: "FactSet",
+                      facts: [
+                        { title: "Environment", value: $environment },
+                        { title: "Tag / Branch", value: $tag },
+                        { title: "Commit", value: ("[" + $commit_short + "](" + $commit_url + ")") },
+                        { title: "Commit message", value: $commit_message },
+                        { title: "Triggered by", value: ($actor + " (" + $event + ")") },
+                        { title: "Result", value: $status }
+                      ]
+                    },
+                    { type: "TextBlock", text: "**Release notes**", wrap: true, spacing: "Medium" },
+                    {
+                      type: "Container",
+                      style: "emphasis",
+                      items: [ { type: "TextBlock", text: $release_notes, wrap: true } ]
+                    }
+                  ],
+                  actions: [
+                    { type: "Action.OpenUrl", title: "View workflow run", url: $run_url },
+                    { type: "Action.OpenUrl", title: "View commit", url: $commit_url }
+                  ]
+                }
+              }]
+            }' \
+          | curl -sS --fail-with-body -X POST -H 'Content-Type: application/json' --data @- "$WEBHOOK"
