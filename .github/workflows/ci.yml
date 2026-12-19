@@ -276,12 +276,25 @@ jobs:
               exit 1
             fi
 
+            # Check the persistent dashboard and key before replacing the current container.
+            hub_dir=/opt/seechange-hub
+            docker run --rm --env-file "$hub_dir/.env" -e HUB_DATA_DIR=/data \
+              --mount "type=bind,src=$hub_dir/data,dst=/data" \
+              "${IMAGE_URI}" node --input-type=module -e '
+                import { accessSync, constants } from "node:fs";
+                import { readStore } from "./lib/storage.mjs";
+                accessSync("/data", constants.W_OK);
+                readStore();
+              '
+
             if docker ps -a --format '{{.Names}}' | grep -Fxq -- "${CONTAINER_NAME}"; then
               docker rm -f "${CONTAINER_NAME}"
             fi
 
             # Bind on all interfaces (0.0.0.0:${OUT_PORT}) so both direct IP and local Nginx can reach it.
             container_id=$(docker run -d \
+              --env-file "$hub_dir/.env" -e HUB_DATA_DIR=/data \
+              --mount "type=bind,src=$hub_dir/data,dst=/data" \
               --name "${CONTAINER_NAME}" \
               -p "${OUT_PORT}:${PORT}" \
               --restart unless-stopped \
